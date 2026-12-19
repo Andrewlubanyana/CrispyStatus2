@@ -12,16 +12,24 @@ var CONFIG = {
     quality: {
         shortSide: 720,        // WhatsApp Status tops out at 720p
         maxFps: 30,
-        crf: 20,               // visual quality target (lower = sharper)
-        maxrate: '3500k',      // cap so 30 s stays well under 16 MB
-        bufsize: '7000k',
+        crf: 19,               // visual quality target (lower = sharper)
+        maxrate: '4000k',      // 30 s ≈ 15 MB + audio: just under 16 MB
+        bufsize: '8000k',
         preset: 'faster',      // better quality per bit than 'superfast'
-        profile: 'main',
+        profile: 'high',       // better detail than 'main' at the same size
         level: '3.1',
         gop: 60,
         audioBitrate: '128k',
         audioRate: 44100,
         audioChannels: 2,
+    },
+    // "Crisp" look, applied before encoding. Sharpening restores the detail
+    // that downscaling softens and helps edges survive WhatsApp's own
+    // compression; a light contrast/saturation lift makes it pop.
+    enhance: {
+        sharpen: 0.55,         // unsharp-mask strength (0 = off, ~1 = strong)
+        contrast: 1.04,
+        saturation: 1.08,
     },
     watermark: {
         text: 'crispystatus.com',
@@ -267,7 +275,65 @@ function makeWatermarkPNG(w, h) {
 // taken from the source's own timestamps (a missed frame repeats the previous
 // one), so sound stays in sync. FFmpeg then only wraps the H.264 stream in an
 // MP4 and adds the audio, which takes seconds.
-var AVC_CODECS = ['avc1.4D401F', 'avc1.42E01F', 'avc1.640028']; // Main 3.1, Baseline 3.1, High 4.0
+// High profile first: same file size, noticeably better detail. Falls back to
+// Main, then Baseline, on encoders that lack it.
+var AVC_CODECS = ['avc1.64001F', 'avc1.640028', 'avc1.4D401F', 'avc1.42E01F']; // High 3.1, High 4.0, Main 3.1, Baseline 3.1
+
+/* ======================== GPU ENHANCE (sharpen + colour) ======================== */
+// Runs an unsharp mask plus a small contrast/saturation lift on the GPU via
+// WebGL, so it costs almost nothing per frame. Returns null if WebGL is
+// unavailable, in which case frames are encoded unenhanced.
+function createEnhancer(w, h) {
+    var e = CONFIG.enhance;
+    var canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    var gl = canvas.getContext('webgl', { preserveDrawingBuffer: true, alpha: false, antialias: false, premultipliedAlpha: false });
+    if (!gl) return null;
+    var vs = 'attribute vec2 p;varying vec2 uv;void main(){uv=vec2(p.x*.5+.5,.5-p.y*.5);gl_Position=vec4(p,0.,1.);}';
+    var fs = 'precision highp float;varying vec2 uv;uniform sampler2D t;uniform vec2 px;uniform float amt,con,sat;' +
+        'void main(){vec3 c=texture2D(t,uv).rgb;' +
+        'vec3 b=(texture2D(t,uv+vec2(px.x,0.)).rgb+texture2D(t,uv-vec2(px.x,0.)).rgb+texture2D(t,uv+vec2(0.,px.y)).rgb+texture2D(t,uv-vec2(0.,px.y)).rgb)*.25;' +
+        'vec3 s=c+amt*(c-b);' +
+        's=(s-.5)*con+.5;' +
+        'float l=dot(s,vec3(.2126,.7152,.0722));s=mix(vec3(l),s,sat);' +
+        'gl_FragColor=vec4(clamp(s,0.,1.),1.);}';
+    function sh(type, src) { var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+    try {
+        var prog = gl.createProgram();
+        gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link');
+        gl.useProgram(prog);
+        var buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        var loc = gl.getAttribLocation(prog, 'p');
+        gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        var tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.uniform2f(gl.getUniformLocation(prog, 'px'), 1 / w, 1 / h);
+        gl.uniform1f(gl.getUniformLocation(prog, 'amt'), e.sharpen);
+        gl.uniform1f(gl.getUniformLocation(prog, 'con'), e.contrast);
+        gl.uniform1f(gl.getUniformLocation(prog, 'sat'), e.saturation);
+        gl.viewport(0, 0, w, h);
+    } catch (err) {
+        logError('Enhancer disabled', err.message);
+        return null;
+    }
+    return {
+        canvas: canvas,
+        // Takes the scaled 2D canvas, writes the enhanced image to this canvas.
+        apply: function(src) {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, src);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            return canvas;
+        },
+    };
+}
 
 async function getFastEncoderConfig(w, h) {
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
@@ -317,6 +383,9 @@ async function encodeVideoFast(clipDuration, useWatermark) {
     canvas.width = size.w; canvas.height = size.h;
     var ctx = canvas.getContext('2d', { alpha: false });
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    var enhancer = CONFIG.enhance.sharpen > 0 || CONFIG.enhance.contrast !== 1 || CONFIG.enhance.saturation !== 1 ? createEnhancer(size.w, size.h) : null;
+    var frameSource = canvas;
+    log('Enhance: ' + (enhancer ? 'GPU sharpen ' + CONFIG.enhance.sharpen : 'off'));
 
     var video = document.createElement('video');
     video.muted = true; video.playsInline = true; video.setAttribute('playsinline', '');
@@ -338,7 +407,7 @@ async function encodeVideoFast(clipDuration, useWatermark) {
 
     function emitUpTo(lastSlot) {
         for (; nextSlot <= lastSlot && nextSlot < totalSlots; nextSlot++) {
-            var frame = new VideoFrame(canvas, { timestamp: Math.round(nextSlot * slotUs), duration: Math.round(slotUs) });
+            var frame = new VideoFrame(frameSource, { timestamp: Math.round(nextSlot * slotUs), duration: Math.round(slotUs) });
             encoder.encode(frame, { keyFrame: nextSlot % CONFIG.quality.gop === 0 });
             frame.close();
         }
@@ -360,6 +429,7 @@ async function encodeVideoFast(clipDuration, useWatermark) {
                 if (haveImage) emitUpTo(slot - 1);
                 ctx.drawImage(video, 0, 0, size.w, size.h);
                 if (useWatermark) drawWatermarkOnCanvas(ctx, size.w, size.h);
+                frameSource = enhancer ? enhancer.apply(canvas) : canvas;
                 haveImage = true;
                 emitUpTo(slot);
                 setProgress(Math.min(90, Math.round(t / clipDuration * 90)));
@@ -430,7 +500,10 @@ async function encodeVideo(clipDuration, useWatermark) {
 
     var q = CONFIG.quality;
     var size = getOutputSize(state.videoWidth, state.videoHeight);
-    var scale = 'scale=' + size.w + ':' + size.h + ':flags=lanczos,setsar=1';
+    var en = CONFIG.enhance;
+    var scale = 'scale=' + size.w + ':' + size.h + ':flags=lanczos,setsar=1' +
+        (en.sharpen > 0 ? ',unsharp=5:5:' + en.sharpen + ':5:5:0' : '') +
+        ',eq=contrast=' + en.contrast + ':saturation=' + en.saturation;
     log('Output: ' + size.w + 'x' + size.h + ', CRF ' + q.crf + ', max ' + q.maxrate + ', watermark ' + (useWatermark ? 'on' : 'off'));
 
     var cmd = ['-y', '-ss', String(state.trimStart), '-i', 'input'];
