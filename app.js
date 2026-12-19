@@ -1,31 +1,28 @@
 /* ==========================================================
-   CRISPY STATUS — v22 — FFmpeg Crash Fix (Removed drawtext)
+   CRISPY STATUS — v23 — Single proper encode, sized for WhatsApp
    ========================================================== */
 
 /* ======================== CONFIG ======================== */
 var CONFIG = {
     maxDuration: 30,
     maxFileSize: 500,
+    // Goal: hand WhatsApp a file that already fits its Status limits
+    // (720p H.264 MP4, ~16 MB max for 30 s) so it has little reason to
+    // re-compress it. Bigger files get crushed by WhatsApp's own encoder.
     quality: {
-        shortSide: 720,    // 🔥 CHANGED BACK TO 720
+        shortSide: 720,        // WhatsApp Status tops out at 720p
+        maxFps: 30,
+        crf: 20,               // visual quality target (lower = sharper)
+        maxrate: '3500k',      // cap so 30 s stays well under 16 MB
+        bufsize: '7000k',
+        preset: 'faster',      // better quality per bit than 'superfast'
+        profile: 'main',
+        level: '3.1',
+        gop: 60,
         audioBitrate: '128k',
         audioRate: 44100,
         audioChannels: 2,
-        fps: 30,
-        preset: 'superfast',
-        profile: 'main',
-        level: '3.1',
-        keyint: 30,
     },
-// ... the rest of your config stays exactly the same
-    tiers: [
-        { maxDur: 5,  vbr: '10000k', maxrate: '12000k', bufsize: '12000k', targetMB: 6.0, bps: 10000000 },
-        { maxDur: 10, vbr: '8000k',  maxrate: '10000k', bufsize: '10000k', targetMB: 10.0, bps: 8000000 },
-        { maxDur: 15, vbr: '8000k',  maxrate: '10000k', bufsize: '10000k', targetMB: 15.0, bps: 8000000 },
-        { maxDur: 20, vbr: '8000k',  maxrate: '10000k', bufsize: '10000k', targetMB: 20.0, bps: 8000000 },
-        { maxDur: 25, vbr: '8000k',  maxrate: '10000k', bufsize: '10000k', targetMB: 25.0, bps: 8000000 },
-        { maxDur: 30, vbr: '8000k',  maxrate: '10000k', bufsize: '10000k', targetMB: 30.0, bps: 8000000 },
-    ],
     watermark: {
         text: 'crispystatus.com',
         fontSize: 28,
@@ -52,10 +49,11 @@ var FUN_MESSAGES = [
     '🔥 Turning up the crispness…', '💎 Polishing your masterpiece…',
     '🎯 Fine-tuning the details…', '🚀 Almost there…',
     '📐 Optimizing every pixel…', '🏆 Making it Status-worthy…',
-    '📱 Using hardware acceleration…', '⚡ GPU-powered encoding…',
+    '📏 Sizing it just right for WhatsApp…', '⚡ Encoding in true H.264…',
 ];
 
 var QUALITY_TIPS = [
+    { icon: '🎯', title: 'Turn on HD if WhatsApp offers it', text: 'When posting, tap the HD button at the top if you see it. Standard quality shrinks your video further.' },
     { icon: '📱', title: 'Post directly to Status', text: 'Open WhatsApp → Status → pick the crispy video. Don\'t use any other app or editor to open it first.' },
     { icon: '🚫', title: 'Never re-edit after download', text: 'Any trimming, filtering, or editing will re-compress your video and destroy the quality.' },
     { icon: '📂', title: 'Use the actual downloaded file', text: 'Don\'t screen-record, screenshot, or forward the video. Always use the original downloaded MP4.' },
@@ -193,48 +191,21 @@ function setButtonLoading(b, l) { if (!b) return; if (l) b.classList.add('loadin
 function setupTrimmer() { var ms = Math.max(0, state.duration - CONFIG.maxDuration), cd = Math.min(CONFIG.maxDuration, state.duration); els.trimSlider.min = 0; els.trimSlider.max = ms; els.trimSlider.value = 0; els.trimSlider.step = 0.1; state.trimStart = 0; els.trimFileName.textContent = truncateFilename(state.file.name, 25); els.trimFileDur.textContent = formatTime(state.duration) + ' total'; els.trimDurLabel.textContent = Math.round(cd) + 's selected'; updateTrimUI(); els.playPreviewBtn.classList.remove('hide'); els.playPreviewBtn.textContent = '▶'; els.trimVideo.pause(); els.trimVideo.currentTime = 0; }
 function updateTrimUI() { var s = parseFloat(els.trimSlider.value), d = state.duration, cd = Math.min(CONFIG.maxDuration, d); els.trimWindow.style.width = (cd / d) * 100 + '%'; els.trimWindow.style.left = (s / d) * 100 + '%'; els.trimStartTime.textContent = formatTime(s); els.trimEndTime.textContent = formatTime(s + cd); state.trimStart = s; }
 
-/* ======================== TIER LOOKUP ======================== */
-function getEncodingTier(duration) {
-    var tiers = CONFIG.tiers;
-    for (var i = 0; i < tiers.length; i++) {
-        if (duration <= tiers[i].maxDur) return tiers[i];
-    }
-    return tiers[tiers.length - 1];
+/* ======================== OUTPUT SIZE ======================== */
+// Scale so the short side is at most 720 px (never upscale), keep aspect
+// ratio, and round to even numbers as H.264 requires.
+function getOutputSize(srcW, srcH) {
+    var even = function(n) { return Math.max(2, Math.round(n / 2) * 2); };
+    var shortSide = Math.min(srcW, srcH);
+    var target = Math.min(CONFIG.quality.shortSide, shortSide);
+    var scale = target / shortSide;
+    return { w: even(srcW * scale), h: even(srcH * scale) };
 }
 
-/* ============================================================
-   HARDWARE ACCELERATED ENGINE
-   ============================================================ */
-function isHardwareEncoderAvailable() {
-    if (!isMobile()) {
-        log('Desktop PC detected: Forcing perfect FFmpeg software engine.');
-        return false;
-    }
-
-    if (typeof MediaRecorder === 'undefined') return false;
-    if (typeof HTMLCanvasElement.prototype.captureStream !== 'function') return false;
-    return !!getBestMimeType(true);
-}
-
-function getBestMimeType(checkOnly = false) {
-    var types = [
-        'video/mp4; codecs="avc1.42E01E, mp4a.40.2"', 
-        'video/mp4',
-        'video/webm; codecs=vp9,opus',
-        'video/webm; codecs=vp8,opus',
-        'video/webm; codecs=vp9',
-        'video/webm; codecs=vp8',
-        'video/webm'
-    ];
-    for (var i = 0; i < types.length; i++) {
-        if (MediaRecorder.isTypeSupported(types[i])) {
-            if (!checkOnly) log('MediaRecorder mime selected: ' + types[i]);
-            return types[i];
-        }
-    }
-    return checkOnly ? false : 'video/webm';
-}
-
+/* ======================== WATERMARK ======================== */
+// The watermark is drawn on a transparent canvas, saved as a PNG and laid
+// over the video by FFmpeg's overlay filter. (FFmpeg's drawtext filter
+// crashes in the WASM build, so text is drawn by the browser instead.)
 function drawWatermarkOnCanvas(ctx, w, h) {
     var wm = CONFIG.watermark;
     var fontSize = Math.max(14, Math.round(h * 0.04));
@@ -274,227 +245,70 @@ function drawWatermarkOnCanvas(ctx, w, h) {
     ctx.shadowOffsetY = 0;
 }
 
-function processWithHardwareEncoder(clipStart, clipDuration, useWatermark) {
+
+function makeWatermarkPNG(w, h) {
+    var canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    drawWatermarkOnCanvas(canvas.getContext('2d'), w, h);
     return new Promise(function(resolve, reject) {
-        log('╔══════════════════════════════════════════╗');
-        log('║   HARDWARE ACCELERATED ENCODER           ║');
-        log('╚══════════════════════════════════════════╝');
-
-        var video = document.createElement('video');
-        video.playsInline = true;
-        video.setAttribute('playsinline', '');
-        video.preload = 'auto';
-        video.src = state.objectUrl;
-        
-        var targetShort = CONFIG.quality.shortSide;
-        var targetW, targetH;
-        var safetyTimeout, drawFrameRaf;
-
-        function cleanupHW() {
-            clearTimeout(safetyTimeout);
-            if (drawFrameRaf) {
-                if ('cancelVideoFrameCallback' in video) video.cancelVideoFrameCallback(drawFrameRaf);
-                else cancelAnimationFrame(drawFrameRaf);
-            }
-            try { video.pause(); } catch (e) {}
-            try { video.removeAttribute('src'); video.load(); } catch (e) {}
-        }
-
-        video.onloadedmetadata = function() {
-            if (state.isPortrait) {
-                targetW = Math.round(targetShort / 2) * 2;
-                targetH = Math.round((video.videoHeight * targetShort / video.videoWidth) / 2) * 2;
-            } else {
-                targetH = Math.round(targetShort / 2) * 2;
-                targetW = Math.round((video.videoWidth * targetShort / video.videoHeight) / 2) * 2;
-            }
-
-            var canvas = document.createElement('canvas');
-            canvas.width = targetW;
-            canvas.height = targetH;
-            
-            var ctx = canvas.getContext('2d', { alpha: false });
-            ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = 'high';
-
-            var canvasStream = canvas.captureStream(CONFIG.quality.fps);
-
-            video.currentTime = clipStart;
-            video.volume = 1; 
-            video.muted = false;
-
-            video.onseeked = function() {
-                video.onseeked = null;
-                
-                video.play().then(function() {
-                    log('Playback started successfully.');
-                    
-                    var audioTrack = null;
-                    var hasAudio = false;
-
-                    try {
-                        var vs = video.captureStream ? video.captureStream() : (video.mozCaptureStream ? video.mozCaptureStream() : null);
-                        if (vs && vs.getAudioTracks().length > 0) {
-                            audioTrack = vs.getAudioTracks()[0];
-                            hasAudio = true;
-                        }
-                    } catch(e) {}
-
-                    if (!hasAudio) {
-                        try {
-                            var AC = window.AudioContext || window.webkitAudioContext;
-                            if (AC) {
-                                var audioCtx = new AC();
-                                var audioSource = audioCtx.createMediaElementSource(video);
-                                var audioDest = audioCtx.createMediaStreamDestination();
-                                var gainNode = audioCtx.createGain();
-                                gainNode.gain.value = 0;
-                                
-                                audioSource.connect(audioDest);
-                                audioSource.connect(gainNode);
-                                gainNode.connect(audioCtx.destination);
-                                
-                                if (audioDest.stream.getAudioTracks().length > 0) {
-                                    audioTrack = audioDest.stream.getAudioTracks()[0];
-                                    hasAudio = true;
-                                }
-                            }
-                        } catch (e) {}
-                    }
-
-                    if (hasAudio && audioTrack) {
-                        canvasStream.addTrack(audioTrack);
-                    }
-
-                    var tier = getEncodingTier(clipDuration);
-                    var mimeType = getBestMimeType();
-                    var recorder;
-
-                    try {
-                        recorder = new MediaRecorder(canvasStream, {
-                            mimeType: mimeType,
-                            videoBitsPerSecond: tier.bps,
-                            audioBitsPerSecond: 128000,
-                        });
-                    } catch (e) {
-                        cleanupHW();
-                        return reject(new Error('MEDIARECORDER_FAILED'));
-                    }
-
-                    var chunks = [];
-                    recorder.ondataavailable = function(e) { if (e.data && e.data.size > 0) chunks.push(e.data); };
-                    recorder.onerror = function(e) { cleanupHW(); reject(new Error('MEDIARECORDER_ERROR')); };
-                    
-                    recorder.onstop = async function() {
-                        var rawBlob = new Blob(chunks, { type: mimeType.split(';')[0] });
-                        cleanupHW();
-                        
-                        try {
-                            updateStatus('Fixing WhatsApp headers… 🔧');
-                            if (!state.ffmpegReady) await loadFFmpeg();
-                            
-                            var fd = new Uint8Array(await rawBlob.arrayBuffer());
-                            var inputExt = mimeType.includes('webm') ? 'webm' : 'mp4';
-                            await state.ffmpeg.writeFile('raw_hw.' + inputExt, fd);
-                            
-                            var cmd = ['-i', 'raw_hw.' + inputExt, '-c', 'copy'];
-                            if (inputExt === 'mp4') {
-                                cmd.push('-movflags', '+faststart');
-                            }
-                            cmd.push('fixed.' + inputExt);
-                            
-                            var exitCode = await state.ffmpeg.exec(cmd);
-                            if (exitCode === 0) {
-                                var fixedData = await state.ffmpeg.readFile('fixed.' + inputExt);
-                                var fixedBlob = new Blob([fixedData.buffer], { type: 'video/' + inputExt });
-                                log('✅ FFmpeg lightning remux successful!');
-                                resolve(fixedBlob);
-                            } else {
-                                throw new Error('Remux failed');
-                            }
-                        } catch (e) {
-                            log('⚠️ Lightning remux failed, falling back to raw hardware blob: ' + e.message);
-                            resolve(rawBlob);
-                        }
-                    };
-
-                    recorder.start(500);
-
-                    var endTime = clipStart + clipDuration;
-                    
-                    function drawFrame() {
-                        if (state.cancelled) { recorder.stop(); return; }
-                        if (video.currentTime >= endTime || video.ended) {
-                            try { recorder.stop(); } catch (e) {}
-                            return;
-                        }
-                        
-                        ctx.drawImage(video, 0, 0, targetW, targetH);
-                        if (useWatermark) drawWatermarkOnCanvas(ctx, targetW, targetH);
-                        
-                        var pct = Math.min(99, Math.round(((video.currentTime - clipStart) / clipDuration) * 100));
-                        setProgress(pct);
-                        
-                        if ('requestVideoFrameCallback' in video) {
-                            drawFrameRaf = video.requestVideoFrameCallback(drawFrame);
-                        } else {
-                            drawFrameRaf = requestAnimationFrame(drawFrame);
-                        }
-                    }
-                    
-                    if ('requestVideoFrameCallback' in video) {
-                        drawFrameRaf = video.requestVideoFrameCallback(drawFrame);
-                    } else {
-                        drawFrameRaf = requestAnimationFrame(drawFrame);
-                    }
-
-                    safetyTimeout = setTimeout(function() {
-                        if (recorder.state === 'recording') {
-                            log('Safety timeout — force stopping');
-                            try { recorder.stop(); } catch (e) {}
-                        }
-                    }, (clipDuration + 5) * 1000);
-
-                }).catch(function(e) {
-                    cleanupHW();
-                    reject(new Error('AUTOPLAY_BLOCKED'));
-                });
-            };
-        };
-
-        video.onerror = function() { reject(new Error('VIDEO_LOAD_FAILED')); };
+        canvas.toBlob(function(b) {
+            if (!b) return reject(new Error('WATERMARK_FAILED'));
+            b.arrayBuffer().then(function(buf) { resolve(new Uint8Array(buf)); }, reject);
+        }, 'image/png');
     });
+}
+
+/* ======================== ENCODER ======================== */
+// One proper H.264 encode for every device. The old phone path played the
+// video and screen-recorded a canvas, which added an extra lossy generation,
+// dropped frames and could produce WebM — all of which made WhatsApp's own
+// compression hit even harder.
+async function encodeVideo(clipDuration, useWatermark) {
+    updateStatus('Loading engine… 🔧');
+    if (!state.ffmpegReady) await loadFFmpeg();
+    if (state.cancelled) throw new Error('CANCELLED');
+
+    updateStatus('Reading video… 📖');
+    var fd = new Uint8Array(await state.file.arrayBuffer());
+    await state.ffmpeg.writeFile('input', fd);
+
+    var q = CONFIG.quality;
+    var size = getOutputSize(state.videoWidth, state.videoHeight);
+    var scale = 'scale=' + size.w + ':' + size.h + ':flags=lanczos,setsar=1';
+    log('Output: ' + size.w + 'x' + size.h + ', CRF ' + q.crf + ', max ' + q.maxrate + ', watermark ' + (useWatermark ? 'on' : 'off'));
+
+    var cmd = ['-y', '-ss', String(state.trimStart), '-i', 'input'];
+    if (useWatermark) {
+        try {
+            await state.ffmpeg.writeFile('wm.png', await makeWatermarkPNG(size.w, size.h));
+            cmd.push('-i', 'wm.png', '-filter_complex', '[0:v]' + scale + '[v];[v][1:v]overlay=0:0[out]', '-map', '[out]');
+        } catch (e) {
+            logError('Watermark skipped', e.message);
+            cmd.push('-vf', scale, '-map', '0:v:0');
+        }
+    } else {
+        cmd.push('-vf', scale, '-map', '0:v:0');
+    }
+    cmd.push('-map', '0:a:0?', '-t', String(clipDuration),
+        '-fpsmax', String(q.maxFps),
+        '-c:v', 'libx264', '-preset', q.preset, '-crf', String(q.crf),
+        '-maxrate', q.maxrate, '-bufsize', q.bufsize,
+        '-profile:v', q.profile, '-level', q.level, '-pix_fmt', 'yuv420p', '-g', String(q.gop),
+        '-c:a', 'aac', '-b:a', q.audioBitrate, '-ar', String(q.audioRate), '-ac', String(q.audioChannels),
+        '-movflags', '+faststart', 'output.mp4');
+
+    updateStatus('Processing perfect frames… 🍳');
+    var exit = await state.ffmpeg.exec(cmd);
+    if (state.cancelled) throw new Error('CANCELLED');
+    if (exit !== 0) throw new Error('FFMPEG_ERROR');
+    var od = await state.ffmpeg.readFile('output.mp4');
+    if (!od || od.byteLength < 1000) throw new Error('OUTPUT_EMPTY');
+    ['input', 'wm.png', 'output.mp4'].forEach(function(f) { state.ffmpeg.deleteFile(f).catch(function() {}); });
+    return new Blob([od.buffer], { type: 'video/mp4' });
 }
 
 /* ======================== FFMPEG FALLBACK ======================== */
 async function loadFFmpeg() { if (state.ffmpegReady) return; if (typeof FFmpegWASM === 'undefined') throw new Error('SCRIPT_NOT_LOADED'); state.ffmpeg = new FFmpegWASM.FFmpeg(); state.ffmpeg.on('log', function(e) { console.log('[FFmpeg]', e.message); }); state.ffmpeg.on('progress', function(e) { var p = Math.min(Math.round(e.progress * 100), 100); if (p > 0) setProgress(p); }); var loaded = false; for (var i = 0; i < CONFIG.cdnUrls.length; i++) { try { updateStatus('Loading engine… ⬇️'); var core = await toBlobURL(CONFIG.cdnUrls[i] + '/ffmpeg-core.js', 'text/javascript'); var wasm = await toBlobURL(CONFIG.cdnUrls[i] + '/ffmpeg-core.wasm', 'application/wasm'); updateStatus('Starting engine… 🔧'); await state.ffmpeg.load({ coreURL: core, wasmURL: wasm }); loaded = true; break; } catch (e) { logError('CDN fail', e.message); } } if (!loaded) throw new Error('ENGINE_LOAD_FAILED'); state.ffmpegReady = true; }
-
-// 🚀 FIX: Removed the crash-inducing 'drawtext' command from the FFmpeg fallback
-async function processWithFFmpegFallback(clipDuration) {
-    log('Using FFmpeg WASM fallback (perfect quality)…');
-    updateStatus('Loading engine… 🔧');
-    if (!state.ffmpegReady) await loadFFmpeg();
-    updateStatus('Reading video… 📖');
-    var fd = new Uint8Array(await state.file.arrayBuffer());
-    await state.ffmpeg.writeFile('input', fd);
-    var tier = getEncodingTier(clipDuration);
-    updateStatus('Processing perfect frames… 🍳');
-    
-    var cmd = ['-y', '-ss', String(state.trimStart), '-i', 'input', '-t', String(clipDuration),
-        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-        '-c:v', 'libx264', '-b:v', tier.vbr, '-maxrate', tier.maxrate, '-bufsize', tier.bufsize,
-        '-preset', CONFIG.quality.preset, '-profile:v', 'main', '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-b:a', '128k',
-        '-movflags', '+faststart', 'output.mp4'];
-
-    var exit = await state.ffmpeg.exec(cmd);
-    if (exit !== 0) throw new Error('FFMPEG_ERROR');
-    var od = await state.ffmpeg.readFile('output.mp4');
-    if (!od || od.byteLength < 1000) throw new Error('OUTPUT_EMPTY');
-    try { await state.ffmpeg.deleteFile('input'); } catch (e) {}
-    try { await state.ffmpeg.deleteFile('output.mp4'); } catch (e) {}
-    return new Blob([od.buffer], { type: 'video/mp4' });
-}
 
 /* ======================== PROCESSING ======================== */
 async function startProcessing() {
@@ -511,54 +325,21 @@ async function startProcessing() {
     showBgNotice();
     var clipDur = Math.min(CONFIG.maxDuration, state.duration);
     try {
-        if (isHardwareEncoderAvailable()) {
-            log('🚀 Hardware encoder available — using fast path');
-            updateStatus('Processing with GPU acceleration… ⚡');
-            updatePiP(0, 'GPU encoding…');
-            try {
-                var hwBlob = await processWithHardwareEncoder(
-                    state.trimStart, clipDur, state.hasWatermark
-                );
-                if (state.cancelled) throw new Error('CANCELLED');
-                if (hwBlob && hwBlob.size > 1000) {
-                    state.outputBlob = hwBlob;
-                    state.outputUrl = URL.createObjectURL(hwBlob);
-                    state.outputSize = hwBlob.size;
-                    state.hwEncoderUsed = true;
-                    log('✅ Hardware encoder succeeded: ' + formatBytes(hwBlob.size));
-                } else {
-                    throw new Error('HW_OUTPUT_TOO_SMALL');
-                }
-            } catch (hwErr) {
-                if (hwErr.message === 'CANCELLED') throw hwErr;
-                log('⚠️ Hardware encoder failed: ' + hwErr.message + ' — falling back to FFmpeg');
-            }
-        } else {
-            log('Hardware encoder bypassed (Desktop PC or unsupported)');
-        }
-
-        if (!state.outputBlob) {
-            log('Using FFmpeg WASM…');
-            updateStatus('Processing perfect frames… 🍳');
-            updatePiP(0, 'Processing…');
-            if (state.cancelled) throw new Error('CANCELLED');
-            var ffBlob = await processWithFFmpegFallback(clipDur);
-            if (state.cancelled) throw new Error('CANCELLED');
-            state.outputBlob = ffBlob;
-            state.outputUrl = URL.createObjectURL(ffBlob);
-            state.outputSize = ffBlob.size;
-        }
+        updatePiP(0, 'Processing…');
+        var blob = await encodeVideo(clipDur, state.hasWatermark);
+        if (state.cancelled) throw new Error('CANCELLED');
+        state.outputBlob = blob;
+        state.outputUrl = URL.createObjectURL(blob);
+        state.outputSize = blob.size;
 
         var sizeMB = state.outputSize / (1024 * 1024);
         var elapsed = ((Date.now() - state.processStartTime) / 1000).toFixed(1);
-        var tier = getEncodingTier(clipDur);
         log('');
         log('╔══════════════════════════════════════╗');
         log('║              RESULTS                 ║');
         log('╠══════════════════════════════════════╣');
         log('║ Time: ' + elapsed + 's');
-        log('║ Size: ' + sizeMB.toFixed(2) + 'MB (target: ~' + tier.targetMB + 'MB)');
-        log('║ Engine: ' + (state.hwEncoderUsed ? '🚀 HARDWARE' : '🐌 FFmpeg WASM'));
+        log('║ Size: ' + sizeMB.toFixed(2) + 'MB');
         log('║ Watermark: ' + (state.hasWatermark ? 'yes' : 'no'));
         log('╚══════════════════════════════════════╝');
         setProgress(100);
@@ -683,26 +464,15 @@ function bindEvents() {
 
 function registerSW() { if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function() {}); }
 function preloadFFmpeg() {
-    if (!isHardwareEncoderAvailable()) {
-        setTimeout(function() { if (!state.ffmpegReady) { log('Preloading FFmpeg (no hw encoder)…'); loadFFmpeg().then(function() { log('Preload ✅'); }).catch(function(e) { log('Preload fail: ' + e.message); }); } }, 3000);
-    } else {
-        log('Hardware encoder available — skipping FFmpeg preload ⚡');
-    }
+    setTimeout(function() { if (!state.ffmpegReady) { log('Preloading FFmpeg…'); loadFFmpeg().then(function() { log('Preload ✅'); }).catch(function(e) { log('Preload fail: ' + e.message); }); } }, 3000);
 }
 
 /* ======================== INIT ======================== */
 function init() {
     log('');
     log('╔══════════════════════════════════════════╗');
-    log('║  CRISPY STATUS v22                       ║');
-    log('║  Frame-Locked Hybrid Engine              ║');
-    log('╠══════════════════════════════════════════╣');
-    log('║ Primary (Mobile): Canvas + FFmpeg Remux  ║');
-    log('║ Fallback (PC): FFmpeg WASM Perfect Encode║');
-    log('║ HW encoder: ' + (isHardwareEncoderAvailable() ? '✅ AVAILABLE' : '❌ bypassed'));
-    if (isHardwareEncoderAvailable()) {
-        log('║ Mime type: ' + getBestMimeType());
-    }
+    log('║  CRISPY STATUS v23                       ║');
+    log('║  720p H.264 encode, WhatsApp-sized       ║');
     log('╚══════════════════════════════════════════╝');
     if (typeof WebAssembly === 'undefined') { alert('Browser not supported.'); return; }
     initEls();
