@@ -2,7 +2,7 @@
    CRISPY STATUS — Service Worker v2
    ========================================================== */
 
-const CACHE = 'crispy-v2';
+const CACHE = 'crispy-v6';  // bump on every app.js change so phones drop the old code
 const SHELL = [
     '/',
     '/index.html',
