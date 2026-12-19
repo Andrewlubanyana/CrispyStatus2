@@ -6,15 +6,17 @@
 var CONFIG = {
     maxDuration: 30,
     maxFileSize: 500,
-    // Goal: hand WhatsApp a file that already fits its Status limits
-    // (720p H.264 MP4, ~16 MB max for 30 s) so it has little reason to
-    // re-compress it. Bigger files get crushed by WhatsApp's own encoder.
+    // WhatsApp re-compresses Status videos, so every lossy step we add stacks
+    // on top of its own. The default therefore encodes at a very high bitrate
+    // (near-transparent) at 720p/30 fps: WhatsApp gets a clean, already-sized
+    // file and our step costs almost nothing. The test profiles below are for
+    // finding a size WhatsApp leaves untouched (see QUALITY_PROFILES).
     quality: {
         shortSide: 720,        // WhatsApp Status tops out at 720p
         maxFps: 30,
-        crf: 19,               // visual quality target (lower = sharper)
-        maxrate: '4000k',      // 30 s ≈ 15 MB + audio: just under 16 MB
-        bufsize: '8000k',
+        crf: 16,               // visual quality target (lower = sharper)
+        maxrate: '10000k',
+        bufsize: '20000k',
         preset: 'faster',      // better quality per bit than 'superfast'
         profile: 'high',       // better detail than 'main' at the same size
         level: '3.1',
@@ -23,13 +25,13 @@ var CONFIG = {
         audioRate: 44100,
         audioChannels: 2,
     },
-    // "Crisp" look, applied before encoding. Sharpening restores the detail
-    // that downscaling softens and helps edges survive WhatsApp's own
-    // compression; a light contrast/saturation lift makes it pop.
+    // Optional look applied before encoding. Off by default: in testing,
+    // sharpening made results worse once WhatsApp re-compressed them,
+    // because the extra fine detail is exactly what its encoder smears.
     enhance: {
-        sharpen: 0.55,         // unsharp-mask strength (0 = off, ~1 = strong)
-        contrast: 1.04,
-        saturation: 1.08,
+        sharpen: 0,            // unsharp-mask strength (0 = off, ~1 = strong)
+        contrast: 1,
+        saturation: 1,
     },
     watermark: {
         text: 'crispystatus.com',
@@ -49,6 +51,58 @@ var CONFIG = {
     wmFreeHours: 24,
     adCountdownSeconds: 5,
 };
+
+/* ======================== TEST PROFILES ======================== */
+// Open the site with ?test in the address (e.g. crispystatus.com/?test) to get
+// a picker for these. Post each result to Status and compare: the goal is to
+// find the highest bitrate WhatsApp leaves untouched. Downloaded files are
+// named after the profile (crispy-status-B-4mbps.mp4) so they're easy to tell
+// apart. Without ?test the app always uses profile A.
+var QUALITY_PROFILES = {
+    A: { label: 'A · Max quality (10 Mbps)', file: 'A-10mbps', crf: 16, maxrate: '10000k', enhance: { sharpen: 0, contrast: 1, saturation: 1 } },
+    B: { label: 'B · 4 Mbps',               file: 'B-4mbps',  crf: 19, maxrate: '4000k',  enhance: { sharpen: 0, contrast: 1, saturation: 1 } },
+    C: { label: 'C · 2.5 Mbps',             file: 'C-2.5mbps', crf: 21, maxrate: '2500k', enhance: { sharpen: 0, contrast: 1, saturation: 1 } },
+    D: { label: 'D · 1.5 Mbps',             file: 'D-1.5mbps', crf: 23, maxrate: '1500k', enhance: { sharpen: 0, contrast: 1, saturation: 1 } },
+    E: { label: 'E · 4 Mbps + sharpen (old)', file: 'E-4mbps-sharp', crf: 19, maxrate: '4000k', enhance: { sharpen: 0.55, contrast: 1.04, saturation: 1.08 } },
+};
+var TEST_MODE = /[?&]test\b/.test(location.search);
+var activeProfile = 'A';
+
+function applyProfile(key) {
+    var p = QUALITY_PROFILES[key] || QUALITY_PROFILES.A;
+    activeProfile = QUALITY_PROFILES[key] ? key : 'A';
+    CONFIG.quality.crf = p.crf;
+    CONFIG.quality.maxrate = p.maxrate;
+    CONFIG.quality.bufsize = (parseInt(p.maxrate, 10) * 2) + 'k';
+    CONFIG.enhance = Object.assign({}, p.enhance);
+    log('Profile ' + activeProfile + ': ' + p.label);
+}
+
+function outputFileName(ext) {
+    var k = state.outputProfile || activeProfile;
+    return 'crispy-status' + (TEST_MODE ? '-' + QUALITY_PROFILES[k].file : '') + '.' + ext;
+}
+
+function setupTestModeUI() {
+    if (!TEST_MODE) return;
+    var anchor = document.getElementById('wm-setting');
+    if (!anchor) return;
+    var box = document.createElement('div');
+    box.className = 'wm-setting';
+    var label = document.createElement('span');
+    label.textContent = '🧪 Test version';
+    var select = document.createElement('select');
+    select.style.cssText = 'font:inherit;padding:6px 8px;border-radius:8px;background:#1b1b33;color:#fff;border:1px solid #444;max-width:60%';
+    Object.keys(QUALITY_PROFILES).forEach(function(k) {
+        var o = document.createElement('option'); o.value = k; o.textContent = QUALITY_PROFILES[k].label; select.appendChild(o);
+    });
+    var saved = localStorage.getItem('crispy_test_profile');
+    if (saved && QUALITY_PROFILES[saved]) select.value = saved;
+    applyProfile(select.value);
+    select.addEventListener('change', function() { localStorage.setItem('crispy_test_profile', select.value); applyProfile(select.value); });
+    box.appendChild(label); box.appendChild(select);
+    anchor.parentNode.insertBefore(box, anchor.nextSibling);
+}
 
 var FUN_MESSAGES = [
     '🍳 Frying up the pixels…', '✨ Sharpening every frame…',
@@ -555,6 +609,7 @@ async function startProcessing() {
     var clipDur = Math.min(CONFIG.maxDuration, state.duration);
     try {
         updatePiP(0, 'Processing…');
+        state.outputProfile = activeProfile;
         var blob;
         try {
             blob = await encodeVideoFast(clipDur, state.hasWatermark);
@@ -627,7 +682,7 @@ function showDone() {
 function downloadVideo() {
     if (!state.outputUrl) return; haptic('medium');
     var ext = (state.outputBlob && state.outputBlob.type && state.outputBlob.type.includes('webm')) ? 'webm' : 'mp4';
-    var a = document.createElement('a'); a.href = state.outputUrl; a.download = 'crispy-status.' + ext;
+    var a = document.createElement('a'); a.href = state.outputUrl; a.download = outputFileName(ext);
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     
     showToast('Video saved! Post it to Status now 🔥', 'success');
@@ -641,7 +696,7 @@ function shareToWhatsApp() {
     
     if (navigator.canShare) {
         var ext = state.outputBlob.type.includes('webm') ? 'webm' : 'mp4';
-        var f = new File([state.outputBlob], 'crispy-status.' + ext, { type: state.outputBlob.type });
+        var f = new File([state.outputBlob], outputFileName(ext), { type: state.outputBlob.type });
         if (navigator.canShare({ files: [f] })) {
             navigator.share({ files: [f] }).then(function() { 
                 showToast('Shared! 🚀', 'success'); 
@@ -712,7 +767,7 @@ function init() {
     log('║  720p H.264 encode, WhatsApp-sized       ║');
     log('╚══════════════════════════════════════════╝');
     if (typeof WebAssembly === 'undefined') { alert('Browser not supported.'); return; }
-    initEls();
+    initEls(); setupTestModeUI();
     try { bindEvents(); } catch (e) { logError('bindEvents', e); return; }
     state.hasWatermark = !isWatermarkFree(); updateWatermarkUI();
     registerSW(); setupInstallPrompt(); setupBackButton(); setupBeforeUnload();
