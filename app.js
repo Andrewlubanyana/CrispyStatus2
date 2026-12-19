@@ -258,8 +258,164 @@ function makeWatermarkPNG(w, h) {
     });
 }
 
-/* ======================== ENCODER ======================== */
-// One proper H.264 encode for every device. The old phone path played the
+/* ======================== FAST ENCODER (WebCodecs) ======================== */
+// Uses the device's built-in H.264 encoder through WebCodecs. The video plays
+// once (muted); each decoded frame is scaled to 720p, watermarked and fed to a
+// real VideoEncoder with a fixed bitrate and keyframe spacing, so it runs at
+// roughly the speed of the clip instead of minutes of WASM encoding.
+// Output is locked to a constant 30 fps: frames land on fixed 1/30 s slots
+// taken from the source's own timestamps (a missed frame repeats the previous
+// one), so sound stays in sync. FFmpeg then only wraps the H.264 stream in an
+// MP4 and adds the audio, which takes seconds.
+var AVC_CODECS = ['avc1.4D401F', 'avc1.42E01F', 'avc1.640028']; // Main 3.1, Baseline 3.1, High 4.0
+
+async function getFastEncoderConfig(w, h) {
+    if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
+    if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return null;
+    var bitrate = parseInt(CONFIG.quality.maxrate, 10) * 1000;
+    // Prefer the hardware encoder (fast); a software one is still a proper
+    // encoder, just slower.
+    var accels = ['prefer-hardware', 'no-preference'];
+    for (var a = 0; a < accels.length; a++) {
+        for (var i = 0; i < AVC_CODECS.length; i++) {
+            var cfg = {
+                codec: AVC_CODECS[i], width: w, height: h,
+                bitrate: bitrate, bitrateMode: 'variable', framerate: CONFIG.quality.maxFps,
+                hardwareAcceleration: accels[a], avc: { format: 'annexb' },
+            };
+            try {
+                var s = await VideoEncoder.isConfigSupported(cfg);
+                if (s.supported) return s.config;
+            } catch (e) {}
+        }
+    }
+    return null;
+}
+
+async function encodeVideoFast(clipDuration, useWatermark) {
+    var size = getOutputSize(state.videoWidth, state.videoHeight);
+    var cfg = await getFastEncoderConfig(size.w, size.h);
+    if (!cfg) throw new Error('FAST_UNSUPPORTED');
+    log('⚡ Fast encoder: ' + cfg.codec + ' ' + size.w + 'x' + size.h + ' @ ' + cfg.bitrate + ' bps');
+
+    // Start loading FFmpeg in parallel; it's only needed for the final step.
+    var ffmpegLoad = state.ffmpegReady ? Promise.resolve() : loadFFmpeg();
+    ffmpegLoad.catch(function() {});
+
+    var chunks = [], encError = null;
+    var encoder = new VideoEncoder({
+        output: function(chunk) {
+            var buf = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(buf);
+            chunks.push(buf);
+        },
+        error: function(e) { encError = e; },
+    });
+    encoder.configure(cfg);
+
+    var canvas = document.createElement('canvas');
+    canvas.width = size.w; canvas.height = size.h;
+    var ctx = canvas.getContext('2d', { alpha: false });
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+
+    var video = document.createElement('video');
+    video.muted = true; video.playsInline = true; video.setAttribute('playsinline', '');
+    video.preload = 'auto'; video.src = state.objectUrl;
+    function withTimeout(p, ms, code) {
+        return Promise.race([p, new Promise(function(_, rej) { setTimeout(function() { rej(new Error(code)); }, ms); })]);
+    }
+    await withTimeout(new Promise(function(res, rej) { video.onloadedmetadata = res; video.onerror = function() { rej(new Error('VIDEO_LOAD_FAILED')); }; }), 15000, 'FAST_LOAD_TIMEOUT');
+    if (state.trimStart > 0) {
+        video.currentTime = state.trimStart;
+        await withTimeout(new Promise(function(res) { video.onseeked = res; }), 15000, 'FAST_SEEK_TIMEOUT');
+    }
+
+    var fps = CONFIG.quality.maxFps, slotUs = 1e6 / fps;
+    var start = state.trimStart, end = start + clipDuration;
+    var totalSlots = Math.max(1, Math.round(clipDuration * fps));
+    var nextSlot = 0, haveImage = false;
+    updateStatus('Encoding in true H.264… ⚡');
+
+    function emitUpTo(lastSlot) {
+        for (; nextSlot <= lastSlot && nextSlot < totalSlots; nextSlot++) {
+            var frame = new VideoFrame(canvas, { timestamp: Math.round(nextSlot * slotUs), duration: Math.round(slotUs) });
+            encoder.encode(frame, { keyFrame: nextSlot % CONFIG.quality.gop === 0 });
+            frame.close();
+        }
+    }
+
+    await new Promise(function(resolve, reject) {
+        var done = false;
+        function finish() { if (done) return; done = true; try { video.pause(); } catch (e) {} resolve(); }
+        function onFrame(now, meta) {
+            if (done) return;
+            if (state.cancelled) { done = true; video.pause(); return reject(new Error('CANCELLED')); }
+            if (encError) { done = true; video.pause(); return reject(encError); }
+            var t = meta.mediaTime - start;
+            if (t >= clipDuration) return finish();
+            if (t >= -0.001) {
+                // This frame covers the slots from its own time onwards; first
+                // fill any earlier slots we missed with the previous image.
+                var slot = Math.max(0, Math.round(t * fps));
+                if (haveImage) emitUpTo(slot - 1);
+                ctx.drawImage(video, 0, 0, size.w, size.h);
+                if (useWatermark) drawWatermarkOnCanvas(ctx, size.w, size.h);
+                haveImage = true;
+                emitUpTo(slot);
+                setProgress(Math.min(90, Math.round(t / clipDuration * 90)));
+            }
+            video.requestVideoFrameCallback(onFrame);
+        }
+        video.onended = finish;
+        // Safety net: never wait much longer than the clip itself.
+        setTimeout(function() { if (!done) { if (haveImage) finish(); else { done = true; video.pause(); reject(new Error('FAST_STALLED')); } } }, (clipDuration * 3 + 15) * 1000);
+        video.requestVideoFrameCallback(onFrame);
+        video.play().catch(function() { done = true; reject(new Error('AUTOPLAY_BLOCKED')); });
+    });
+
+    // Pad to the full clip length with the last image (the final frame or two).
+    if (haveImage) emitUpTo(totalSlots - 1);
+    log('⚡ Playback done: ' + nextSlot + ' frames, encoder queue ' + encoder.encodeQueueSize);
+    await encoder.flush();
+    encoder.close();
+    try { video.removeAttribute('src'); video.load(); } catch (e) {}
+    if (encError) throw encError;
+    if (nextSlot < 2 || !chunks.length) throw new Error('FAST_NO_FRAMES');
+
+    var total = chunks.reduce(function(n, c) { return n + c.byteLength; }, 0);
+    var h264 = new Uint8Array(total), off = 0;
+    chunks.forEach(function(c) { h264.set(c, off); off += c.byteLength; });
+    chunks = null;
+    log('⚡ Encoded ' + nextSlot + ' frames (' + formatBytes(total) + ')');
+
+    // Wrap the H.264 stream in an MP4 and add the original audio as AAC.
+    // The video is copied as-is, so this takes seconds.
+    updateStatus('Adding sound… 🔊');
+    try {
+        await ffmpegLoad;
+        var q = CONFIG.quality;
+        await state.ffmpeg.writeFile('v.h264', h264);
+        await state.ffmpeg.writeFile('input', new Uint8Array(await state.file.arrayBuffer()));
+        var exit = await state.ffmpeg.exec(['-y',
+            '-fflags', '+genpts', '-f', 'h264', '-framerate', String(fps), '-i', 'v.h264',
+            '-ss', String(start), '-t', String(clipDuration), '-i', 'input',
+            '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy',
+            '-c:a', 'aac', '-b:a', q.audioBitrate, '-ar', String(q.audioRate), '-ac', String(q.audioChannels),
+            '-movflags', '+faststart', 'out.mp4']);
+        if (exit !== 0) throw new Error('MUX_FAILED');
+        var od = await state.ffmpeg.readFile('out.mp4');
+        ['v.h264', 'input', 'out.mp4'].forEach(function(f) { state.ffmpeg.deleteFile(f).catch(function() {}); });
+        if (!od || od.byteLength < 1000) throw new Error('OUTPUT_EMPTY');
+        return new Blob([od.buffer], { type: 'video/mp4' });
+    } catch (e) {
+        if (state.cancelled) throw new Error('CANCELLED');
+        logError('Final MP4 step failed', e.message);
+        throw new Error('FAST_MUX_FAILED');
+    }
+}
+
+/* ======================== ENCODER (FFmpeg fallback) ======================== */
+// Software H.264 encode for devices without WebCodecs. The old phone path played the
 // video and screen-recorded a canvas, which added an extra lossy generation,
 // dropped frames and could produce WebM — all of which made WhatsApp's own
 // compression hit even harder.
@@ -326,7 +482,15 @@ async function startProcessing() {
     var clipDur = Math.min(CONFIG.maxDuration, state.duration);
     try {
         updatePiP(0, 'Processing…');
-        var blob = await encodeVideo(clipDur, state.hasWatermark);
+        var blob;
+        try {
+            blob = await encodeVideoFast(clipDur, state.hasWatermark);
+        } catch (fastErr) {
+            if (fastErr.message === 'CANCELLED') throw fastErr;
+            log('Fast encoder not used (' + fastErr.message + ') — using FFmpeg');
+            setProgress(0);
+            blob = await encodeVideo(clipDur, state.hasWatermark);
+        }
         if (state.cancelled) throw new Error('CANCELLED');
         state.outputBlob = blob;
         state.outputUrl = URL.createObjectURL(blob);
